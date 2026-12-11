@@ -32,12 +32,13 @@ private const val RECENCY_DAYS = 14.0
 private const val FAMILIAR_SIZE = 30
 private const val MAX_PER_ARTIST = 2
 private const val MAX_SONG_SECONDS = 600
-private val NOT_MUSIC = Regex("""\b(en vivo|live|full album|[aá]lbum completo|concierto|concert)\b""", RegexOption.IGNORE_CASE)
+private val NOT_MUSIC = Regex("""\b(en vivo|live|full album|[aá]lbum completo|concierto|concert|mix)\b""", RegexOption.IGNORE_CASE)
 
 data class Playlist(val id: String, val name: String, val songs: List<Song>)
 
-data class Taste(val song: Song, val plays: Int, val skips: Int, val lastPlayed: Long) {
-    val score get() = plays - 2 * skips
+/** full: veces que la escuchaste casi entera (90% o más), que dice más que solo darle play. */
+data class Taste(val song: Song, val plays: Int, val skips: Int, val lastPlayed: Long, val full: Int = 0) {
+    val score get() = plays + full - 2 * skips
 }
 
 data class LibraryData(
@@ -45,6 +46,9 @@ data class LibraryData(
     val playlists: List<Playlist> = emptyList(),
     val tastes: List<Taste> = emptyList(),
     val downloads: List<Song> = emptyList(),
+    // "No me interesa": nunca más en sugerencias, hasta que lo muestres de nuevo.
+    val hiddenSongs: List<Song> = emptyList(),
+    val hiddenArtists: List<String> = emptyList(),
 )
 
 private fun songs(list: List<Song>) = JSONArray(list.map { it.toJson() })
@@ -57,9 +61,11 @@ fun LibraryData.toJson(): JSONObject = JSONObject()
         JSONObject().put("id", it.id).put("name", it.name).put("songs", songs(it.songs))
     }))
     .put("tastes", JSONArray(tastes.map {
-        it.song.toJson().put("plays", it.plays).put("skips", it.skips).put("last", it.lastPlayed)
+        it.song.toJson().put("plays", it.plays).put("skips", it.skips).put("last", it.lastPlayed).put("full", it.full)
     }))
     .put("downloads", songs(downloads))
+    .put("hiddenSongs", songs(hiddenSongs))
+    .put("hiddenArtists", JSONArray(hiddenArtists))
 
 fun libraryFromJson(json: JSONObject) = LibraryData(
     favorites = json.getJSONArray("favorites").objects().map(::songFromJson),
@@ -71,9 +77,12 @@ fun libraryFromJson(json: JSONObject) = LibraryData(
         )
     },
     tastes = json.getJSONArray("tastes").objects().map {
-        Taste(songFromJson(it), it.getInt("plays"), it.getInt("skips"), it.getLong("last"))
+        Taste(songFromJson(it), it.getInt("plays"), it.getInt("skips"), it.getLong("last"), it.optInt("full"))
     },
     downloads = json.getJSONArray("downloads").objects().map(::songFromJson),
+    // Copias de seguridad antiguas no traen estas listas.
+    hiddenSongs = json.optJSONArray("hiddenSongs")?.objects()?.map(::songFromJson).orEmpty(),
+    hiddenArtists = json.optJSONArray("hiddenArtists")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
 )
 
 /** Código de texto para copiar y pegar, comprimido porque el historial crece rápido. */
@@ -100,6 +109,7 @@ fun LibraryData.mergedWith(other: LibraryData): LibraryData {
             plays = same.maxOf { it.plays },
             skips = same.maxOf { it.skips },
             lastPlayed = same.maxOf { it.lastPlayed },
+            full = same.maxOf { it.full },
         )
     }
     return LibraryData(
@@ -107,17 +117,26 @@ fun LibraryData.mergedWith(other: LibraryData): LibraryData {
         playlists = playlists + other.playlists.filter { it.id !in knownPlaylists },
         tastes = mergedTastes.sortedByDescending { it.lastPlayed },
         downloads = (downloads + other.downloads).distinctBy { it.url },
+        hiddenSongs = (hiddenSongs + other.hiddenSongs).distinctBy { it.url },
+        hiddenArtists = (hiddenArtists + other.hiddenArtists).distinct(),
     )
 }
 
 /** Saltar en los primeros segundos dice "no me gusta" con más fuerza: cuenta doble. */
-fun LibraryData.recorded(song: Song, played: Boolean, now: Long, earlySkip: Boolean = false): LibraryData {
+fun LibraryData.recorded(
+    song: Song,
+    played: Boolean,
+    now: Long,
+    earlySkip: Boolean = false,
+    complete: Boolean = false,
+): LibraryData {
     val old = tastes.firstOrNull { it.song.url == song.url }
     val updated = Taste(
         song = song,
         plays = (old?.plays ?: 0) + if (played) 1 else 0,
         skips = (old?.skips ?: 0) + if (played) 0 else if (earlySkip) 2 else 1,
         lastPlayed = now,
+        full = (old?.full ?: 0) + if (complete) 1 else 0,
     )
     return copy(tastes = (listOf(updated) + tastes.filter { it.song.url != song.url }).take(MAX_TASTES))
 }
@@ -155,8 +174,8 @@ fun LibraryData.familiar(now: Long = System.currentTimeMillis()): List<Song> =
 
 /** Lo que no debe entrar en sugerencias: lo que saltas, y como mucho 2 por artista. */
 fun LibraryData.suggestable(songs: List<Song>, alreadyPerArtist: Map<String, Int> = emptyMap()): List<Song> {
-    val disliked = dislikedUrls()
-    val badArtists = dislikedArtists()
+    val disliked = dislikedUrls() + hiddenSongs.map { it.url }
+    val badArtists = dislikedArtists() + hiddenArtists
     val perArtist = alreadyPerArtist.toMutableMap()
     return songs.filter { song ->
         val artist = mainArtist(song.artist).lowercase()
@@ -224,8 +243,17 @@ object Library {
         if (adding && !Storage.isReady(song.url)) Storage.download(context, song)
     }
 
-    fun record(song: Song, played: Boolean, earlySkip: Boolean = false) =
-        change { it.recorded(song, played, System.currentTimeMillis(), earlySkip) }
+    fun record(song: Song, played: Boolean, earlySkip: Boolean = false, complete: Boolean = false) =
+        change { it.recorded(song, played, System.currentTimeMillis(), earlySkip, complete) }
+
+    fun hideSong(song: Song) = change { d -> d.copy(hiddenSongs = (d.hiddenSongs + song).distinctBy { it.url }) }
+
+    fun hideArtist(name: String) =
+        change { d -> d.copy(hiddenArtists = (d.hiddenArtists + mainArtist(name).lowercase()).distinct()) }
+
+    fun showSong(url: String) = change { d -> d.copy(hiddenSongs = d.hiddenSongs.filter { it.url != url }) }
+
+    fun showArtist(name: String) = change { d -> d.copy(hiddenArtists = d.hiddenArtists - name) }
 
     fun createPlaylist(name: String, songs: List<Song> = emptyList()) {
         change { it.copy(playlists = it.playlists + Playlist(UUID.randomUUID().toString(), name, songs)) }

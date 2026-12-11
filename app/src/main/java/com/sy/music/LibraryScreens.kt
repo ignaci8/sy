@@ -46,6 +46,7 @@ private const val FAVORITES = "favorites"
 private const val DOWNLOADS = "downloads"
 private const val BACKUP = "backup"
 private const val PLAYLIST_PREFIX = "playlist:"
+private const val HIDDEN = "ocultos"
 private val CACHE_CHOICES = listOf(1, 2, 5, 10)
 
 @Composable
@@ -68,6 +69,7 @@ internal fun LibraryTab(model: PlayerModel) {
             }
             page == DOWNLOADS -> DownloadsPage(model)
             page == BACKUP -> BackupPage()
+            page == HIDDEN -> HiddenPage(library, model)
             page.startsWith(PLAYLIST_PREFIX) -> {
                 val playlist = library.playlists.firstOrNull { it.id == page.removePrefix(PLAYLIST_PREFIX) }
                 if (playlist == null) {
@@ -130,6 +132,12 @@ private fun LibraryRoot(library: LibraryData, model: PlayerModel, open: (String)
         item { SectionTitle("Ajustes") }
         item { LibraryRow("Copia de seguridad", "Exportar o importar todos tus datos") { open(BACKUP) } }
         item {
+            LibraryRow(
+                "Ocultos",
+                "${library.hiddenSongs.size} canciones y ${library.hiddenArtists.size} artistas que no se recomiendan",
+            ) { open(HIDDEN) }
+        }
+        item {
             Text("Espacio para el caché de lo escuchado", modifier = Modifier.padding(top = 12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CACHE_CHOICES.forEach { gb ->
@@ -148,6 +156,28 @@ private fun LibraryRoot(library: LibraryData, model: PlayerModel, open: (String)
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(bottom = 24.dp),
             )
+        }
+    }
+}
+
+/** Lo marcado con "No me interesa", para devolverlo a las sugerencias si fue un error. */
+@Composable
+private fun HiddenPage(library: LibraryData, model: PlayerModel) {
+    LazyColumn {
+        item { SectionTitle("Artistas ocultos") }
+        if (library.hiddenArtists.isEmpty()) item { Text("Ninguno.") }
+        items(library.hiddenArtists) { artist ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(artist.replaceFirstChar { it.uppercase() }, Modifier.weight(1f))
+                TextButton(onClick = { Library.showArtist(artist) }) { Text("Mostrar de nuevo") }
+            }
+        }
+        item { SectionTitle("Canciones ocultas") }
+        if (library.hiddenSongs.isEmpty()) item { Text("Ninguna.") }
+        items(library.hiddenSongs) { song ->
+            SongItem(song, model, trailing = {
+                TextButton(onClick = { Library.showSong(song.url) }) { Text("Mostrar de nuevo") }
+            })
         }
     }
 }

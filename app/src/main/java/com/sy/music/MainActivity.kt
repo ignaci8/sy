@@ -330,10 +330,16 @@ private fun HomeTab(model: PlayerModel) {
             }
         }
         item {
-            CoverRow("Mixes para ti", home.mixes) { mix ->
-                CoverCard("Mix de ${mix.artist}", "Con ${mix.seed.title}", mix.thumbnail, size = BIG_COVER) {
-                    model.play(mix.seed) // la radio de YouTube sigue sola desde esta canción
-                }
+            // Primero lo nuevo de la semana, después un mix por cada estilo que escuchas.
+            val discovery = home.discovery.takeIf { it.isNotEmpty() }?.let { Mix("Descubrimiento semanal", null, it) }
+            CoverRow("Mixes para ti", listOfNotNull(discovery) + home.mixes) { mix ->
+                CoverCard(
+                    mix.title,
+                    if (mix === discovery) "Solo canciones nuevas para ti" else "${mix.songs.size} canciones",
+                    mix.thumbnail,
+                    size = BIG_COVER,
+                    cover = if (mix.thumbnail == null) ({ PlaylistCover(mix.songs, BIG_COVER) }) else null,
+                ) { model.playAll(mix.songs, 0) }
             }
         }
         item {
@@ -392,6 +398,13 @@ private fun SearchTab(model: PlayerModel) {
                         }
                     }
                 }
+            }
+            item {
+                CoverRow("Playlists", model.playlistResults) { playlist ->
+                    CoverCard(playlist.title, playlist.year, playlist.thumbnail, size = 140.dp) { model.openAlbum(playlist.id) }
+                }
+            }
+            if (model.artistResults.isNotEmpty() || model.playlistResults.isNotEmpty()) {
                 item { SectionTitle("Canciones") }
             }
             items(model.results) { song ->
@@ -605,6 +618,21 @@ internal fun SongMenu(song: Song, model: PlayerModel) {
                 onClick = {
                     open = false
                     choosing = true
+                },
+            )
+            // Como en YouTube: deja de sugerirse. Se puede deshacer en Biblioteca > Ocultos.
+            DropdownMenuItem(
+                text = { Text("No me interesa") },
+                onClick = {
+                    model.hideSong(song)
+                    open = false
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("No recomendar a ${mainArtist(song.artist)}") },
+                onClick = {
+                    model.hideArtist(song.artist)
+                    open = false
                 },
             )
         }

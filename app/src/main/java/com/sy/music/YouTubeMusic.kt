@@ -16,6 +16,7 @@ private const val BROWSER =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 private const val ONLY_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
 private const val ONLY_SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+private const val ONLY_PLAYLISTS = "EgWKAQIoAWoMEA4QChADEAQQCRAF"
 private const val MAX_TOP_SONGS = 30
 private const val RECENT_RELEASES = 8
 private const val MAX_RECENT_SONGS = 40
@@ -35,10 +36,22 @@ data class ArtistPage(
     val topSongs: List<Song>,
     val discography: List<Discography>,
 )
-data class AlbumPage(val title: String, val artist: String, val thumbnail: String?, val songs: List<Song>)
+data class AlbumPage(
+    val title: String,
+    val artist: String,
+    val thumbnail: String?,
+    val songs: List<Song>,
+    val saveable: Boolean = true, // tus propias playlists ya están guardadas
+)
 
 /** Lo justo del perfil de un artista para el Inicio: una sola consulta, sin páginas extra. */
-data class ArtistShelves(val artist: ArtistRef, val albums: List<Album>, val playlists: List<Album>)
+data class ArtistShelves(
+    val artist: ArtistRef,
+    val albums: List<Album>,
+    val playlists: List<Album>,
+    val related: List<ArtistRef> = emptyList(), // "Puede que también te guste", según YouTube Music
+    val topSongs: List<Song> = emptyList(),
+)
 
 /** "Queen, David Bowie" o "Queen - Topic" son de Queen. */
 fun mainArtist(raw: String) = raw.removeSuffix(" - Topic").substringBefore(',').substringBefore(" & ").trim()
@@ -141,28 +154,50 @@ object YouTubeMusic {
                 }
             }
 
+    /** Playlists de YouTube Music: se abren con album(id) y se pueden guardar como propias. */
+    fun searchPlaylists(query: String): List<Album> =
+        all(call("search", JSONObject().put("query", query).put("params", ONLY_PLAYLISTS)), "musicResponsiveListItemRenderer")
+            .mapNotNull { item ->
+                val id = item.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+                    ?.optString("browseId").orEmpty()
+                val title = column(item, 0).firstOrNull()
+                if (!id.startsWith("VL") || title == null) return@mapNotNull null
+                // Quién la hizo y cuántas veces se escuchó.
+                Album(id, title, column(item, 1).joinToString("").replace(" • ", " · "), thumbnailOf(item.optJSONObject("thumbnail")))
+            }
+
     /** Las canciones traen el artista como texto; este busca su perfil. */
     fun artistFromName(rawName: String): ArtistPage? {
         val match = searchArtists(mainArtist(rawName)).firstOrNull() ?: return null
         return artist(match.id)
     }
 
-    fun artistShelves(rawName: String): ArtistShelves? {
-        val match = searchArtists(mainArtist(rawName)).firstOrNull() ?: return null
-        val root = browse(match.id)
-        val playlists = all(root, "musicTwoRowItemRenderer").mapNotNull { item ->
+    fun artistShelves(rawName: String): ArtistShelves? =
+        searchArtists(mainArtist(rawName)).firstOrNull()?.let(::shelvesOf)
+
+    fun shelvesOf(artist: ArtistRef): ArtistShelves {
+        val root = browse(artist.id)
+        val cards = all(root, "musicTwoRowItemRenderer").map { item ->
             val id = item.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
                 ?.optString("browseId").orEmpty()
-            if (!id.startsWith("VL")) return@mapNotNull null
+            Triple(id, item, runs(item.optJSONObject("title")).firstOrNull().orEmpty())
+        }
+        val playlists = cards.filter { it.first.startsWith("VL") }.map { (id, item, title) ->
             Album(
                 id = id,
-                title = runs(item.optJSONObject("title")).firstOrNull().orEmpty(),
+                title = title,
                 // "Lista de reproducción • YouTube Music": basta con quién la hizo.
                 year = runs(item.optJSONObject("subtitle")).joinToString("").split(" • ").getOrNull(1).orEmpty(),
                 thumbnail = thumbnailOf(item.optJSONObject("thumbnailRenderer")),
             )
         }
-        return ArtistShelves(match, albumsIn(root), playlists.distinctBy { it.id })
+        val related = cards.filter { it.first.startsWith("UC") && it.first != artist.id }.map { (id, item, title) ->
+            ArtistRef(id, title, thumbnailOf(item.optJSONObject("thumbnailRenderer")))
+        }
+        val name = artist.name
+        val topSongs = all(all(root, "musicShelfRenderer").firstOrNull(), "musicResponsiveListItemRenderer")
+            .mapNotNull { songFromRow(it, name, null) }
+        return ArtistShelves(artist, albumsIn(root), playlists.distinctBy { it.id }, related.distinctBy { it.id }, topSongs)
     }
 
     fun artist(id: String): ArtistPage {

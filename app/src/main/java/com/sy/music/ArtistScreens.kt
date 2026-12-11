@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,7 +57,13 @@ internal fun DetailScreen(model: PlayerModel) {
 }
 
 @Composable
-private fun Header(title: String, subtitle: String?, thumbnail: String?, onPlay: () -> Unit) {
+private fun Header(
+    title: String,
+    subtitle: String?,
+    thumbnail: String?,
+    onSave: (() -> Unit)? = null,
+    onPlay: () -> Unit,
+) {
     AsyncImage(
         thumbnail,
         contentDescription = null,
@@ -70,7 +77,10 @@ private fun Header(title: String, subtitle: String?, thumbnail: String?, onPlay:
         modifier = Modifier.padding(top = 16.dp),
     )
     subtitle?.let { Text(it) }
-    Button(onClick = onPlay, modifier = Modifier.padding(vertical = 8.dp)) { Text("Reproducir") }
+    Row(Modifier.padding(vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
+        Button(onClick = onPlay) { Text("Reproducir") }
+        onSave?.let { OutlinedButton(onClick = it) { Text("Guardar en mi biblioteca") } }
+    }
 }
 
 @Composable
@@ -131,7 +141,12 @@ private fun ArtistView(artist: ArtistPage, model: PlayerModel) {
 private fun AlbumView(album: AlbumPage, model: PlayerModel) {
     LazyColumn {
         item {
-            Header(album.title, album.artist, album.thumbnail) { model.playAll(album.songs, 0) }
+            Header(
+                album.title,
+                album.artist,
+                album.thumbnail,
+                onSave = if (album.saveable) model::saveOpenedAsPlaylist else null,
+            ) { model.playAll(album.songs, 0) }
         }
         items(album.songs) { song ->
             SongItem(song, model, onClick = { model.playAll(album.songs, album.songs.indexOf(song)) })

@@ -28,6 +28,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val POSITION_REFRESH_MS = 500L
+private const val PREF_SHUFFLE = "aleatorio_activo"
+private const val MAX_PLAYLIST_RESULTS = 10
 private const val MAX_ARTIST_RESULTS = 6
 private val LINK = Regex("""https?://\S+""")
 
@@ -48,9 +50,14 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     /** Lo que sonará después, en el orden real (también con aleatorio), con su posición en la cola. */
     var upcoming by mutableStateOf(emptyList<Pair<Int, MediaItem>>())
         private set
-    var shuffle by mutableStateOf(false)
+    private val prefs = app.getSharedPreferences("sy", android.content.Context.MODE_PRIVATE)
+    var shuffle by mutableStateOf(prefs.getBoolean(PREF_SHUFFLE, false))
         private set
+    /** El orden de antes de revolver, para volver a él al apagar el aleatorio. */
+    private var originalOrder = emptyList<String>()
     var artistResults by mutableStateOf(emptyList<ArtistRef>())
+        private set
+    var playlistResults by mutableStateOf(emptyList<Album>())
         private set
     var artist by mutableStateOf<ArtistPage?>(null)
         private set
@@ -195,16 +202,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
 
     private fun sync(player: Player) {
         current = player.currentMediaItem
-        shuffle = player.shuffleModeEnabled
-        upcoming = buildList {
-            val timeline = player.currentTimeline
-            if (timeline.isEmpty) return@buildList
-            var i = timeline.getNextWindowIndex(player.currentMediaItemIndex, Player.REPEAT_MODE_OFF, shuffle)
-            while (i != C.INDEX_UNSET) {
-                add(i to player.getMediaItemAt(i))
-                i = timeline.getNextWindowIndex(i, Player.REPEAT_MODE_OFF, shuffle)
-            }
-        }
+        // La fila ya está en el orden en que sonará, también con aleatorio.
+        upcoming = (player.currentMediaItemIndex + 1 until player.mediaItemCount).map { it to player.getMediaItemAt(it) }
         isPlaying = player.isPlaying
         buffering = player.playbackState == Player.STATE_BUFFERING
     }
@@ -238,7 +237,18 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             "${playlist.songs.size} canciones",
             playlist.songs.firstNotNullOfOrNull { it.thumbnail },
             playlist.songs,
+            saveable = false,
         )
+    }
+
+    /** Copia la playlist o álbum abierto a tu biblioteca, donde puedes agregarle y quitarle canciones. */
+    fun saveOpenedAsPlaylist() {
+        val opened = album ?: return
+        if (Library.data.value.playlists.any { it.name == opened.title && it.songs.size == opened.songs.size }) {
+            return toast("Ya está en tu biblioteca")
+        }
+        Library.createPlaylist(opened.title, opened.songs)
+        toast("Guardada en tu biblioteca: ${opened.title}")
     }
 
     fun search(query: String) {
@@ -267,6 +277,12 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                 emptyList()
             }
             if (query == lastQuery) artistResults = found
+        }
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                runCatching { YouTubeMusic.searchPlaylists(query).take(MAX_PLAYLIST_RESULTS) }.getOrDefault(emptyList())
+            }
+            if (query == lastQuery) playlistResults = found
         }
     }
 
@@ -347,8 +363,25 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         artist = null
     }
 
-    fun toggleShuffle() {
-        withPlayer { it.shuffleModeEnabled = !it.shuffleModeEnabled }
+    /**
+     * Aleatorio de verdad: revuelve las canciones que vienen, así "A continuación" es lo que sonará
+     * y la radio solo entra al terminar. Al apagarlo, vuelven a su orden original.
+     */
+    fun toggleShuffle() = withPlayer { player ->
+        shuffle = !shuffle
+        prefs.edit().putBoolean(PREF_SHUFFLE, shuffle).apply()
+        val start = player.currentMediaItemIndex + 1
+        if (start >= player.mediaItemCount) return@withPlayer
+        val coming = (start until player.mediaItemCount).map { player.getMediaItemAt(it) }
+        val reordered = if (shuffle) {
+            originalOrder = coming.map { it.mediaId }
+            coming.shuffled()
+        } else {
+            val position = originalOrder.withIndex().associate { it.value to it.index }
+            coming.sortedBy { position[it.mediaId] ?: Int.MAX_VALUE } // lo nuevo queda al final
+        }
+        player.removeMediaItems(start, player.mediaItemCount)
+        player.addMediaItems(reordered)
     }
 
     /** Entra justo después de lo ya puesto en la fila a mano, antes de la radio. */
@@ -389,8 +422,16 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun playAll(songs: List<Song>, startIndex: Int) {
         error = null
         queuedByHand.clear()
+        // Con aleatorio: parte la que tocaste y el resto revuelto, como en Spotify.
+        val ordered = if (shuffle) {
+            originalOrder = songs.map { it.url }
+            listOf(songs[startIndex]) + (songs - songs[startIndex]).shuffled()
+        } else {
+            songs
+        }
+        val first = if (shuffle) 0 else startIndex
         withPlayer { player ->
-            player.setMediaItems(songs.map { it.toMediaItem() }, startIndex, 0)
+            player.setMediaItems(ordered.map { it.toMediaItem() }, first, 0)
             player.prepare()
             player.play()
         }
@@ -456,6 +497,16 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun removeDownload(song: Song) = Storage.remove(getApplication(), song)
 
     fun toggleFavorite(song: Song) = Library.toggleFavorite(getApplication(), song)
+
+    fun hideSong(song: Song) {
+        Library.hideSong(song)
+        toast("No volverá a sugerirse")
+    }
+
+    fun hideArtist(name: String) {
+        Library.hideArtist(name)
+        toast("No se recomendará más a ${mainArtist(name)}")
+    }
 
     fun togglePlay() = withPlayer {
         if (it.isPlaying) {

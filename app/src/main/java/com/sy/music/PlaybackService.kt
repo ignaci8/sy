@@ -51,13 +51,13 @@ private const val SAFE_BUFFER_MS = 20_000L
 private const val BUFFER_CHECK_MS = 1_000L
 private const val SAVE_POSITION_MS = 10_000L
 private const val EARLY_SKIP_MS = 10_000L
+private const val COMPLETE_FRACTION = 0.9
 private const val LIKED_MEMORY = 5
 private const val FAMILIAR_EVERY = 5
 private const val MAX_SAVED_SONGS = 100
 private const val LAST_SESSION = "ultima_sesion"
 private const val SAVED_QUEUE = "fila"
 private const val SAVED_POSITION = "segundo"
-private const val SAVED_SHUFFLE = "aleatorio"
 private val NETWORK_ERRORS = setOf(
     PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
@@ -119,7 +119,11 @@ class PlaybackService : MediaSessionService() {
             val played = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION || old.positionMs >= MIN_LISTEN_MS
             // Una canción que no alcanzó a sonar por falta de internet no dice nada de tus gustos.
             if (played || item.mediaId == soundedId) {
-                Library.record(item.toSong(), played, earlySkip = !played && old.positionMs < EARLY_SKIP_MS)
+                // Como YouTube: cuánto la escuchaste dice más que haberle dado play.
+                val length = item.mediaMetadata.durationMs ?: 0
+                val complete = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
+                    (length > 0 && old.positionMs >= length * COMPLETE_FRACTION)
+                Library.record(item.toSong(), played, earlySkip = !played && old.positionMs < EARLY_SKIP_MS, complete = complete)
             }
             if (played) likedThisSession = (likedThisSession - item.mediaId + item.mediaId).takeLast(LIKED_MEMORY)
             playedThisSession += item.mediaId
@@ -210,6 +214,9 @@ class PlaybackService : MediaSessionService() {
             })
             .build()
 
+        // El aleatorio de Android reordena en secreto al reemplazar canciones y se saltaba parte
+        // de la playlist; ahora la pantalla revuelve la fila de verdad.
+        exo.shuffleModeEnabled = false
         restoreLastSession()
         exo.addListener(object : Player.Listener {
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) = saveQueue()
@@ -251,7 +258,7 @@ class PlaybackService : MediaSessionService() {
         for (i in from until minOf(player.mediaItemCount, from + MAX_SAVED_SONGS)) {
             songs.put(player.getMediaItemAt(i).toSong().toJson())
         }
-        saved.edit().putString(SAVED_QUEUE, songs.toString()).putBoolean(SAVED_SHUFFLE, player.shuffleModeEnabled).apply()
+        saved.edit().putString(SAVED_QUEUE, songs.toString()).apply()
         savePosition()
     }
 
@@ -263,7 +270,6 @@ class PlaybackService : MediaSessionService() {
     private fun restoreLastSession() {
         val items = lastSessionItems() ?: return
         exo.setMediaItems(items, 0, saved.getLong(SAVED_POSITION, 0))
-        exo.shuffleModeEnabled = saved.getBoolean(SAVED_SHUFFLE, false)
         exo.prepare()
     }
 

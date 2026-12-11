@@ -3,6 +3,7 @@ package com.sy.music
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.random.Random
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -73,6 +74,47 @@ class YouTubeTest {
         val live = Song("https://www.youtube.com/watch?v=l", "Tema (En Vivo)", "Otro", 200, null)
         val long = Song("https://www.youtube.com/watch?v=g", "Mix", "Otro2", 3600, null)
         assertEquals(same.take(2), LibraryData().suggestable(same + live + long))
+    }
+
+    @Test
+    fun groupsArtistsByStyle() {
+        val related = mapOf(
+            "a-ha" to setOf("duran duran", "tears for fears", "the police"),
+            "Duran Duran" to setOf("a-ha", "spandau ballet"),
+            "Tears for Fears" to setOf("simple minds", "duran duran", "the police"),
+            "Bad Bunny" to setOf("ozuna", "anuel aa"),
+            "Ozuna" to setOf("bad bunny"),
+        )
+        assertEquals(
+            listOf(listOf("a-ha", "Duran Duran", "Tears for Fears"), listOf("Bad Bunny", "Ozuna")),
+            styleGroups(listOf("a-ha", "Duran Duran", "Tears for Fears", "Bad Bunny", "Ozuna"), related),
+        )
+    }
+
+    @Test
+    fun rankingPrefersYourArtistsAndLeavesRoomToDiscover() {
+        val now = 100L * 86_400_000
+        val loved = (1..6).map { Song("https://www.youtube.com/watch?v=l$it", "L$it", "Amado $it", 200, null) }
+        val unknown = (1..6).map { Song("https://www.youtube.com/watch?v=u$it", "U$it", "Nuevo $it", 200, null) }
+        val heardToday = Song("https://www.youtube.com/watch?v=h", "H", "Amado 1", 200, null)
+        val data = LibraryData(tastes = loved.map { Taste(it, 5, 0, now - 30L * 86_400_000) } + Taste(heardToday, 5, 0, now))
+        val ranked = data.rank(unknown + loved + heardToday, now, 10, Random(1))
+        println("Orden: ${ranked.map { it.title }}")
+        assertEquals(10, ranked.size)
+        assertTrue(ranked.take(4).all { it in loved })
+        // 1 de cada 5 para descubrir; si se acaban las conocidas, se rellena con nuevas.
+        assertTrue(ranked[4] in unknown && ranked.take(8).count { it in unknown } == 1)
+        // Lo que escuchaste hoy queda después de tus otras favoritas.
+        assertTrue(heardToday !in ranked || ranked.indexOf(heardToday) > ranked.indexOfLast { it in loved })
+    }
+
+    @Test
+    fun discoveryOnlyHasNewArtists() {
+        val known = Song("https://www.youtube.com/watch?v=k", "K", "Conocido", 200, null)
+        val sameArtist = Song("https://www.youtube.com/watch?v=k2", "K2", "Conocido", 200, null)
+        val fresh = Song("https://www.youtube.com/watch?v=n", "N", "Nuevo", 200, null)
+        val data = LibraryData(tastes = listOf(Taste(known, 1, 0, 0)))
+        assertEquals(listOf(fresh), data.discovery(listOf(known, sameArtist, fresh), 0))
     }
 
     @Test
@@ -152,6 +194,30 @@ class YouTubeTest {
         val othersInTop = tangana.topSongs.filter { !it.artist.startsWith("C. Tangana") }.map { it.url }
         assertTrue(tanganaGuest.map { it.url }.containsAll(othersInTop))
         assertTrue(tanganaGuest.none { it.artist.startsWith("C. Tangana") })
+    }
+
+    @Test
+    fun wholeHomeFeedWithRealData() {
+        val now = System.currentTimeMillis()
+        val songs = listOf("a-ha Take On Me", "Duran Duran Hungry Like the Wolf", "Bad Bunny Tití Me Preguntó")
+            .map { YouTube.search(it).first() }
+        val data = LibraryData(tastes = songs.map { Taste(it, 4, 0, now, 2) })
+        val feed = kotlinx.coroutines.runBlocking { Home.build(data) }
+        println("Mixes: ${feed.mixes.map { it.title + " (" + it.songs.size + ")" }}")
+        println("Descubrimiento: ${feed.discovery.size}, ej: ${feed.discovery.take(4).map { it.title + " - " + it.artist }}")
+        println("Para ti: ${feed.forYou.size}, ej: ${feed.forYou.take(6).map { it.title + " - " + it.artist }}")
+        assertTrue(feed.mixes.isNotEmpty() && feed.forYou.size >= 20)
+        assertEquals(feed, homeFromJson(feed.toJson()))
+    }
+
+    @Test
+    fun searchFindsPlaylistsThatOpen() {
+        val found = YouTubeMusic.searchPlaylists("rock de los 80")
+        println("Playlists: ${found.take(5).map { it.title + " / " + it.year }}")
+        assertTrue(found.size >= 3)
+        val opened = YouTubeMusic.album(found.first().id)
+        println("Abierta: ${opened.title}, ${opened.songs.size} canciones")
+        assertTrue(opened.songs.size >= 10)
     }
 
     @Test
