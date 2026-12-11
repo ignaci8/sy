@@ -127,6 +127,11 @@ object YouTube {
         urls.remove(songUrl)
     }
 
+    /** YouTube amarra cada enlace de audio a la red que lo pidió: con otra red ya no sirven. */
+    fun forgetAll() {
+        urls.clear()
+    }
+
     private fun idOf(url: String) = url.substringAfter("v=").substringBefore('&')
 
     private fun toSong(item: StreamInfoItem) = Song(

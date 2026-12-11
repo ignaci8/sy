@@ -17,6 +17,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -92,27 +93,11 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     private val queuedByHand = mutableSetOf<String>()
     private var lastQuery = ""
     private var controller: MediaController? = null
-    private val controllerFuture = MediaController.Builder(
-        app,
-        SessionToken(app, ComponentName(app, PlaybackService::class.java)),
-    ).buildAsync()
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private val waiting = mutableListOf<(MediaController) -> Unit>()
 
     init {
-        controllerFuture.addListener(
-            {
-                controller = controllerFuture.get().apply {
-                    addListener(object : Player.Listener {
-                        override fun onEvents(player: Player, events: Player.Events) = sync(player)
-
-                        override fun onPlayerError(e: PlaybackException) {
-                            error = "No se pudo reproducir (${e.errorCodeName})"
-                        }
-                    })
-                    sync(this)
-                }
-            },
-            ContextCompat.getMainExecutor(app),
-        )
+        connect()
         loadHome()
         viewModelScope.launch {
             update = try {
@@ -122,6 +107,60 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 null // sin internet o sin GitHub: se revisa al abrir de nuevo
             }
+        }
+    }
+
+    /**
+     * La pantalla habla con el reproductor de fondo. Si Android lo cerró tras una pausa larga,
+     * la conexión se pierde: se vuelve a armar con la siguiente orden, sin cerrar la app.
+     */
+    private fun connect() {
+        if (controllerFuture != null) return
+        val app = getApplication<Application>()
+        val future = MediaController.Builder(app, SessionToken(app, ComponentName(app, PlaybackService::class.java)))
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(controller: MediaController) {
+                    if (this@PlayerModel.controller === controller) this@PlayerModel.controller = null
+                    controllerFuture = null
+                }
+            })
+            .buildAsync()
+        controllerFuture = future
+        future.addListener(
+            {
+                val connected = try {
+                    future.get()
+                } catch (e: Exception) {
+                    controllerFuture = null
+                    waiting.clear()
+                    toast("No se pudo conectar con el reproductor")
+                    return@addListener
+                }
+                controller = connected.apply {
+                    addListener(object : Player.Listener {
+                        override fun onEvents(player: Player, events: Player.Events) = sync(player)
+
+                        override fun onPlayerError(e: PlaybackException) {
+                            error = "No se pudo reproducir (${e.errorCodeName})"
+                        }
+                    })
+                    sync(this)
+                }
+                waiting.toList().forEach { it(connected) }
+                waiting.clear()
+            },
+            ContextCompat.getMainExecutor(app),
+        )
+    }
+
+    /** Toda orden al reproductor pasa por aquí, para reconectar si hace falta. */
+    private fun withPlayer(action: (MediaController) -> Unit) {
+        val current = controller
+        if (current != null && current.isConnected) {
+            action(current)
+        } else {
+            waiting += action
+            connect()
         }
     }
 
@@ -145,6 +184,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     /** Solo corre mientras la pantalla de la app está visible. */
     suspend fun trackPosition() {
         while (true) {
+            if (controller == null) connect() // al volver a la app, que muestre lo que de verdad suena
             controller?.let {
                 positionMs = it.currentPosition
                 durationMs = it.duration.coerceAtLeast(0)
@@ -308,17 +348,16 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleShuffle() {
-        controller?.run { shuffleModeEnabled = !shuffleModeEnabled }
+        withPlayer { it.shuffleModeEnabled = !it.shuffleModeEnabled }
     }
 
     /** Entra justo después de lo ya puesto en la fila a mano, antes de la radio. */
-    fun addToQueue(song: Song) {
-        val player = controller ?: return
-        if (player.mediaItemCount == 0) return play(song)
-        if (player.currentMediaItem?.mediaId == song.url) return toast("Ya está sonando")
+    fun addToQueue(song: Song) = withPlayer { player ->
+        if (player.mediaItemCount == 0) return@withPlayer play(song)
+        if (player.currentMediaItem?.mediaId == song.url) return@withPlayer toast("Ya está sonando")
         val existing = (0 until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == song.url }
         // El gesto puede avisar dos veces; una canción nunca va repetida en la cola.
-        if (existing != null && existing > player.currentMediaItemIndex && song.url in queuedByHand) return
+        if (existing != null && existing > player.currentMediaItemIndex && song.url in queuedByHand) return@withPlayer
         existing?.let { player.removeMediaItem(it) }
         var position = player.currentMediaItemIndex + 1
         while (position < player.mediaItemCount && player.getMediaItemAt(position).mediaId in queuedByHand) position++
@@ -340,20 +379,20 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun play(song: Song) {
         error = null
         queuedByHand.clear()
-        controller?.run {
-            setMediaItem(song.toMediaItem())
-            prepare()
-            play()
+        withPlayer {
+            it.setMediaItem(song.toMediaItem())
+            it.prepare()
+            it.play()
         }
     }
 
     fun playAll(songs: List<Song>, startIndex: Int) {
         error = null
         queuedByHand.clear()
-        controller?.run {
-            setMediaItems(songs.map { it.toMediaItem() }, startIndex, 0)
-            prepare()
-            play()
+        withPlayer { player ->
+            player.setMediaItems(songs.map { it.toMediaItem() }, startIndex, 0)
+            player.prepare()
+            player.play()
         }
     }
 
@@ -418,25 +457,25 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleFavorite(song: Song) = Library.toggleFavorite(getApplication(), song)
 
-    fun togglePlay() {
-        controller?.run { if (isPlaying) pause() else play() }
+    fun togglePlay() = withPlayer {
+        if (it.isPlaying) {
+            it.pause()
+        } else {
+            // Tras un error el reproductor queda detenido: hay que prepararlo de nuevo para que suene.
+            if (it.playbackState == Player.STATE_IDLE) it.prepare()
+            it.play()
+        }
     }
 
-    fun next() {
-        controller?.seekToNextMediaItem()
-    }
+    fun next() = withPlayer { it.seekToNextMediaItem() }
 
-    fun previous() {
-        controller?.seekToPrevious()
-    }
+    fun previous() = withPlayer { it.seekToPrevious() }
 
-    fun seekTo(ms: Long) {
-        controller?.seekTo(ms)
-    }
+    fun seekTo(ms: Long) = withPlayer { it.seekTo(ms) }
 
-    fun jumpTo(queueIndex: Int) {
-        controller?.seekTo(queueIndex, 0)
-    }
+    fun jumpTo(queueIndex: Int) = withPlayer { it.seekTo(queueIndex, 0) }
 
-    override fun onCleared() = MediaController.releaseFuture(controllerFuture)
+    override fun onCleared() {
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+    }
 }

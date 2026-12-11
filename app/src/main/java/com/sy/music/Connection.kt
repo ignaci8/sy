@@ -37,6 +37,7 @@ object Connection {
             override fun onAvailable(network: Network) { // otra red: lo aprendido ya no vale
                 slowUntil = 0
                 unusableUntil = 0
+                YouTube.forgetAll()
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =

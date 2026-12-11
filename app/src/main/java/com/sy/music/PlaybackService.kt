@@ -95,6 +95,7 @@ class PlaybackService : MediaSessionService() {
     private var errors = 0
     private var engineFailures = 0
     private var soundedId: String? = null
+    private var renewedLinkFor: String? = null
     private var stall: Job? = null
     private var preload: Job? = null
     private val playedOffline = mutableSetOf<String>()
@@ -170,6 +171,7 @@ class PlaybackService : MediaSessionService() {
                 if (playing) {
                     errors = 0
                     engineFailures = 0
+                    renewedLinkFor = null
                 }
             }
 
@@ -408,6 +410,14 @@ class PlaybackService : MediaSessionService() {
 
     private fun handleError(error: PlaybackException) {
         Log.w("SY", "Fallo de reproducción", error)
+        val current = exo.currentMediaItem?.mediaId
+        // Un enlace vencido o de otra red: se pide uno nuevo una vez, sin culpar al motor principal.
+        if (isForbidden(error) && current != null && renewedLinkFor != current) {
+            renewedLinkFor = current
+            YouTube.forget(current)
+            exo.prepare()
+            return
+        }
         if (isEngineFailure(error)) {
             exo.currentMediaItem?.let { YouTube.forget(it.mediaId) }
             if (++engineFailures >= ENGINE_FAILURES_BEFORE_RESERVE) {
@@ -424,6 +434,9 @@ class PlaybackService : MediaSessionService() {
             exo.prepare()
         }
     }
+
+    private fun isForbidden(error: PlaybackException) = generateSequence<Throwable>(error) { it.cause }
+        .any { it is HttpDataSource.InvalidResponseCodeException && it.responseCode == HTTP_FORBIDDEN }
 
     /** Solo cuenta si falló la pieza de YouTube, no si falta internet o una canción no existe. */
     private fun isEngineFailure(error: PlaybackException) =
