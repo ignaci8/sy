@@ -116,6 +116,8 @@ object YouTubeMusic {
     private const val CLIENT_VERSION = "1.20260101.01.00"
     private val http = OkHttpClient()
 
+    internal fun request(endpoint: String, body: JSONObject) = call(endpoint, body)
+
     private fun call(endpoint: String, body: JSONObject): JSONObject {
         val client = JSONObject()
             .put("clientName", "WEB_REMIX")
@@ -286,6 +288,88 @@ object YouTubeMusic {
             thumbnail = thumbnail,
             songs = all(root, "musicResponsiveListItemRenderer").mapNotNull { songFromRow(it, artist, thumbnail) },
         )
+    }
+}
+
+private const val EXPLICIT_BADGE = "MUSIC_EXPLICIT_BADGE"
+private const val MAX_VERSION_LENGTH_DIFF_S = 10
+private const val NO_VERSION = ""
+
+/** Lo que hace falta para reconocer otra versión de la misma canción. */
+data class SongVersion(val id: String, val title: String, val artist: String, val seconds: Long, val explicit: Boolean)
+
+private fun titleKey(title: String) =
+    title.lowercase().replace('’', '\'').filter { it.isLetterOrDigit() || it == '*' }
+
+/** "B**ch" en el título censurado calza con las letras que le faltan. */
+fun sameTitle(censored: String, explicit: String): Boolean {
+    val pattern = titleKey(censored).split(Regex("""\*+""")).joinToString("""[\p{L}\p{N}]+""") { Regex.escape(it) }
+    return Regex(pattern).matches(titleKey(explicit).replace("*", ""))
+}
+
+/** La versión explícita del mismo artista, con el mismo nombre y casi la misma duración. */
+fun explicitMatch(song: SongVersion, results: List<SongVersion>): SongVersion? = results.firstOrNull {
+    it.explicit && it.id != song.id &&
+        sameTitle(song.title, it.title) &&
+        mainArtist(it.artist).equals(mainArtist(song.artist), ignoreCase = true) &&
+        (song.seconds == 0L || it.seconds == 0L || kotlin.math.abs(it.seconds - song.seconds) <= MAX_VERSION_LENGTH_DIFF_S)
+}
+
+private fun seconds(text: String?) =
+    text?.takeIf { DURATION.matches(it) }?.split(':')?.fold(0L) { total, part -> total * 60 + part.toLong() } ?: 0L
+
+/** Si YouTube Music marca la canción como explícita y, si no, si existe su versión explícita. */
+object ExplicitSearch {
+    fun versionOf(id: String): SongVersion? {
+        val panel = all(YouTubeMusic.request("next", JSONObject().put("videoId", id).put("isAudioOnly", true)), "playlistPanelVideoRenderer")
+            .firstOrNull { it.optString("videoId") == id } ?: return null
+        return SongVersion(
+            id = id,
+            title = runs(panel.optJSONObject("title")).joinToString(""),
+            artist = runs(panel.optJSONObject("longBylineText")).firstOrNull().orEmpty(),
+            seconds = seconds(runs(panel.optJSONObject("lengthText")).firstOrNull()),
+            explicit = panel.toString().contains(EXPLICIT_BADGE),
+        )
+    }
+
+    fun searchVersions(query: String): List<SongVersion> =
+        all(YouTubeMusic.request("search", JSONObject().put("query", query).put("params", ONLY_SONGS)), "musicResponsiveListItemRenderer")
+            .mapNotNull { item ->
+                val song = songFromRow(item, "", null) ?: return@mapNotNull null
+                SongVersion(song.url.substringAfter("v="), song.title, song.artist, song.seconds, item.toString().contains(EXPLICIT_BADGE))
+            }
+
+    /** El id de la versión explícita, o null si la canción ya lo es o no tiene otra versión. */
+    fun explicitId(id: String): String? {
+        val song = versionOf(id) ?: return null
+        if (song.explicit) return null
+        return explicitMatch(song, searchVersions("${song.title} ${mainArtist(song.artist)}"))?.id
+    }
+}
+
+/** Muchas canciones están dos veces en YouTube, la normal y la censurada: siempre suena la normal. */
+object Uncensored {
+    private lateinit var prefs: android.content.SharedPreferences
+
+    fun init(context: android.content.Context) {
+        prefs = context.getSharedPreferences("versiones_explicitas", android.content.Context.MODE_PRIVATE)
+    }
+
+    /** La dirección cuyo audio debe sonar. Se revisa una sola vez por canción y queda guardado. */
+    fun audioUrl(songUrl: String): String {
+        if (!::prefs.isInitialized) return songUrl // pruebas sin celular
+        val id = songUrl.substringAfter("v=").substringBefore('&')
+        val known = prefs.getString(id, null)
+        if (known != null) return if (known == NO_VERSION) songUrl else "https://www.youtube.com/watch?v=$known"
+        if (Connection.slow) return songUrl // con internet malo, primero que suene
+        return try {
+            val found = ExplicitSearch.explicitId(id)
+            prefs.edit().putString(id, found ?: NO_VERSION).apply()
+            if (found == null) songUrl else "https://www.youtube.com/watch?v=$found"
+        } catch (e: Exception) {
+            android.util.Log.i("SY", "No se pudo revisar la versión explícita", e)
+            songUrl // se vuelve a intentar la próxima vez
+        }
     }
 }
 

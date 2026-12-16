@@ -124,6 +124,33 @@ class YouTubeTest {
     }
 
     @Test
+    fun recognizesTheExplicitVersion() {
+        assertTrue(sameTitle("B**ch, Don't Kill My Vibe", "Bitch, Don’t Kill My Vibe"))
+        assertTrue(sameTitle("Not Like Us", "NOT LIKE US"))
+        assertTrue(!sameTitle("Not Like Us", "Not Like Us (Remix)"))
+        val clean = SongVersion("c", "Song", "Artista", 200, explicit = false)
+        val results = listOf(
+            SongVersion("r", "Song (Remix)", "Artista", 200, explicit = true),
+            SongVersion("o", "Song", "Otro", 200, explicit = true),
+            SongVersion("l", "Song", "Artista", 260, explicit = true),
+            SongVersion("c2", "Song", "Artista", 201, explicit = false),
+            SongVersion("e", "Song", "Artista, Invitado", 203, explicit = true),
+        )
+        assertEquals("e", explicitMatch(clean, results)?.id)
+    }
+
+    @Test
+    fun findsExplicitVersionOnYouTubeMusic() {
+        // Versión censurada del álbum: debe encontrar la normal.
+        val found = ExplicitSearch.explicitId("hS14M2QeGjk")
+        println("Versión explícita: $found")
+        assertEquals("hDgPW4kIdUI", found)
+        // Ya explícita, o una sin otra versión: se queda igual.
+        assertEquals(null, ExplicitSearch.explicitId("phLb_SoPBlA"))
+        assertEquals(null, ExplicitSearch.explicitId(YouTube.search("Daft Punk Get Lucky").first().url.substringAfter("v=")))
+    }
+
+    @Test
     fun extrasAnswerForARealSong() {
         val song = YouTube.search("Daft Punk Get Lucky").first()
         val lyrics = Extras.lyrics(song)

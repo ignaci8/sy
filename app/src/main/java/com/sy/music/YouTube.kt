@@ -92,7 +92,7 @@ object YouTube {
     fun streamUrl(songUrl: String, low: Boolean = false): String {
         val now = System.currentTimeMillis()
         val stream = urls[songUrl]?.takeIf { now - it.savedAt < URL_LIFETIME_MS }
-            ?: audioStreams(songUrl).let { StreamUrls(best(it).content, lowest(it).content, now) }
+            ?: audioStreams(Uncensored.audioUrl(songUrl)).let { StreamUrls(best(it).content, lowest(it).content, now) }
                 .also { urls[songUrl] = it }
         return if (low) stream.low else stream.best
     }

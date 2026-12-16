@@ -34,6 +34,7 @@ private const val BYTES_PER_GB = 1024L * 1024 * 1024
 private const val DEFAULT_CACHE_GB = 1
 private const val PREFS = "sy"
 private const val PREF_CACHE_GB = "cache_gb"
+private const val PREF_EXPLICIT_RESET = "cache_sin_censura"
 private const val MAX_PARALLEL_DOWNLOADS = 2
 private const val CHANNEL_ID = "descargas"
 private const val NOTIFICATION_ID = 7
@@ -52,6 +53,7 @@ class SyApp : Application() {
         super.onCreate()
         Library.init(this)
         Connection.init(this)
+        Uncensored.init(this)
         Storage.init(this)
     }
 }
@@ -84,8 +86,15 @@ object Storage {
     fun init(context: Context) {
         val database = StandaloneDatabaseProvider(context)
         val downloads = SimpleCache(File(context.filesDir, "downloads"), NoOpCacheEvictor(), database)
+        val listenedDir = File(context.cacheDir, "listened")
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // Lo escuchado antes podía ser la versión censurada: se vacía una vez para que vuelva la normal.
+        if (!prefs.getBoolean(PREF_EXPLICIT_RESET, false)) {
+            SimpleCache.delete(listenedDir, database)
+            prefs.edit().putBoolean(PREF_EXPLICIT_RESET, true).apply()
+        }
         listened = SimpleCache(
-            File(context.cacheDir, "listened"),
+            listenedDir,
             LeastRecentlyUsedCacheEvictor(cacheLimitGb(context) * BYTES_PER_GB),
             database,
         )
